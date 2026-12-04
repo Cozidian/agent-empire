@@ -165,6 +165,7 @@ Enter or double-click a planet to open its workspace:
   planet takes it. If all agents are working, it waits; agents waiting for permission are not free.
   With no live agents, the composer defaults to launching a new ship. **Tab** switches between
   an available agent and a new ship; **↑↓** chooses Claude, Codex or Grok when launching.
+  Tasks sent from separate galaxy windows each get their own entry in the mission log.
 - **Launch an agent from Home** (`e`): choose a species and open its native terminal.
 - **Open another terminal** (`b`): start your normal shell in the project folder. Open as many
   as you need for `git pull`, development servers, logs and manual testing. Shells never take
@@ -189,8 +190,9 @@ Enter or double-click a planet to open its workspace:
   ship to build or renovate it, as an ordinary task you can inspect before sending. **b** opens a
   terminal in the project, **c** opens comms with its lead ship, and **Ctrl+R** re-reads the files.
 
-The project header shows branch, changed files and ahead/behind counts. Agent rows show their
-current task or question. On wider terminals, selecting an agent with a handoff shows its actual
+The project header shows the branch, changed files and commit counts relative to its upstream.
+On the next survey, push and pull hints clear if the branch has no upstream or HEAD is detached.
+Agent rows show their current task or question. On wider terminals, selecting an agent with a handoff shows its actual
 recent terminal output, including testing instructions when the agent provided them. This is an
 excerpt, not an independently verified summary. Open the native terminal for the full conversation.
 

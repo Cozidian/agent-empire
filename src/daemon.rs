@@ -1844,19 +1844,17 @@ fn handle(hub: &Shared, req: Req) -> Resp {
         }
         Req::Mission { cwd, text, kind, launch, attachments, role, to, campaign, spec } => {
             if let Err(msg) = crate::screenshots::validate(&attachments) { return Resp::Err { msg }; }
-            let id = hub.lock().unwrap().missions.iter().map(|m| m.id).max().unwrap_or(0) + 1;
-            let prompt = crate::screenshots::prompt(&text, &attachments);
-            let mut m = Mission { id, cwd: cwd.clone(), text: text.clone(), attachments, state: "queued".into(), agent: to.filter(|_| !launch), at: unix_now(), done_at: None, fleet: None, campaign, campaign_job: String::new(), outcome: None };
-            if launch {
+            let at = unix_now();
+            let (state, agent) = if launch {
+                let prompt = crate::screenshots::prompt(&text, &attachments);
                 match spawn(hub, &kind, &cwd, None, Some(&prompt), Role::parse(&role), &spec, &[]) {
-                    Ok(aid) => {
-                        m.state = "sent".into();
-                        m.agent = Some(aid);
-                    }
+                    Ok(aid) => ("sent", Some(aid)),
                     Err(e) => return Resp::Err { msg: e.to_string() },
                 }
-            }
-            hub.lock().unwrap().missions.push(m);
+            } else { ("queued", to) };
+            let mut h = hub.lock().unwrap();
+            let id = h.missions.iter().map(|m| m.id).max().unwrap_or(0) + 1;
+            h.missions.push(Mission { id, cwd, text, attachments, state: state.into(), agent, at, campaign, ..Mission::default() });
             Resp::Ok
         }
         Req::Broadcast { ids, text } => {
@@ -2657,6 +2655,37 @@ mod shell_privacy_tests {
         assert!(!serde_json::to_string(&v).unwrap().contains("private-test"));
         a.keys("x");
         assert!(a.task.is_empty() && a.typed.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod mission_tests {
+    use super::*;
+
+    #[test]
+    fn simultaneous_submissions_can_be_scrubbed_individually() {
+        let hub = Shared::default();
+        hub.lock().unwrap().missions.push(Mission { id: 40, state: "done".into(), ..Mission::default() });
+        let start = std::sync::Barrier::new(8);
+        thread::scope(|s| {
+            for i in 0..8 {
+                let (hub, start) = (&hub, &start);
+                s.spawn(move || {
+                    STAND_IN.with(|p| *p.borrow_mut() = Some("/bin/true".into()));
+                    let req = Req::Mission { cwd: "/".into(), text: format!("task {i}"), kind: "codex".into(), launch: i % 2 == 0,
+                        attachments: vec![], role: String::new(), to: None, campaign: None, spec: ShipSpec::default() };
+                    start.wait();
+                    assert!(matches!(handle(hub, req), Resp::Ok));
+                });
+            }
+        });
+        let missions = hub.lock().unwrap().missions.clone();
+        let mut ids: Vec<_> = missions.iter().map(|m| m.id).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, (40..=48).collect::<Vec<_>>());
+        let id = missions.iter().find(|m| m.text == "task 0").unwrap().id;
+        assert!(matches!(handle(&hub, Req::Scrub { id }), Resp::Ok));
+        assert_eq!(hub.lock().unwrap().missions, missions.into_iter().filter(|m| m.id != id).collect::<Vec<_>>());
     }
 }
 
