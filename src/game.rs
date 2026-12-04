@@ -520,7 +520,7 @@ pub enum Mode {
     /// A world's structures (its AI resources): what stands, and what can be built.
     Build { planet: String, sel: usize },
     /// A world's missions (its stations' too), grouped by `App::log_sort`; `open` ones show in full.
-    Log { world: String, sel: usize, open: HashSet<u32> },
+    Log { world: String, sel: usize, open: HashSet<u32>, from_home: Option<u32> },
     /// A short task for the planet's next available agent or a new ship.
     Brief { planet: String, text: Line, kind: usize, launch: bool, attachments: Vec<Attachment>, sending: bool },
     /// The situation log in full: filter it, read an entry's details. `id` is the selected entry
@@ -680,6 +680,7 @@ pub struct App {
     /// Situation log entries wheeled past in the side panel (0 = newest at the top).
     pub log_off: usize,
     pub missions: Vec<Mission>,
+    briefing: crate::briefing::Briefing,
     pub log_sort: LogSort,
     pub trade_view: TradeView,
     pub trade_world: Option<String>,
@@ -973,6 +974,7 @@ impl App {
             pick: None,
             survey: survey::Snapshot::default(),
             missions: Vec::new(),
+            briefing: Default::default(),
             prestige: if cfg!(test) { Default::default() } else { std::fs::read_to_string(prestige_file()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default() },
             fanfares: Vec::new(),
             history: if cfg!(test) { Default::default() } else { std::fs::read_to_string(history_file()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default() },
@@ -1224,7 +1226,18 @@ impl App {
                 self.say(Ev::Mission, format!("★ fleet order complete · {} ships · {what}", all.len()), v3(1.0, 0.85, 0.4));
             }
         }
+        // keep the log on the mission being read when another ship finishes or a queued task arrives
+        let reading = match &self.mode {
+            Mode::Log { world, sel, from_home: Some(_), .. } if self.missions != missions =>
+                self.mission_log(world).get(*sel).map(|(_, m)| (world.clone(), m.id, *sel)),
+            _ => None,
+        };
         self.missions = missions;
+        if let Some((world, id, old)) = reading {
+            let log = self.mission_log(&world);
+            let next = log.iter().position(|(_, m)| m.id == id).unwrap_or_else(|| old.min(log.len().saturating_sub(1)));
+            if let Mode::Log { sel, .. } = &mut self.mode { *sel = next; }
+        }
     }
 
     /// The blocked agent whose question is on screen: the selected one if it's
@@ -2556,6 +2569,7 @@ fn restore() {
 
 fn game_loop(o: &mut io::Stdout, client: &Client, sound: Option<&Sound>, stale: Option<String>) -> io::Result<()> {
     let mut app = App::new();
+    let visit = crate::daemon::dirs_state().join("visit.json");
     match crate::workspace::Config::load() {
         Ok(c) => { app.workspace = c; app.discover(); }
         Err(e) => app.toast(format!("Cannot read workspace: {e}"), 0.0),
@@ -2609,6 +2623,9 @@ fn game_loop(o: &mut io::Stdout, client: &Client, sound: Option<&Sound>, stale: 
                     }
                 }
                 Msg::Agents(list, missions) => {
+                    if (!app.loaded || app.missions != missions) && let Err(e) = app.briefing.observe(&visit, &missions) {
+                        app.say(Ev::Error, format!("Cannot save the Home briefing: {e}"), v3(1.0, 0.4, 0.3));
+                    }
                     app.apply(list, t, &mut cues);
                     app.track(missions, &mut cues);
                 }
@@ -2932,7 +2949,7 @@ fn planet_input(app: &mut App, l: &Lay, client: &Client, ev: &Event, t: f32) {
 
 /// The ordinary actions available on a planet.
 #[derive(Clone)]
-pub enum WorkAct { Research, Project(String), Agent(u32), Launch, Terminal, Task, Files, Edit(Kind, String), Anomalies, Pulls, Root, Add, Refresh }
+pub enum WorkAct { Research, Project(String), Finished { project: String, id: u32, at: u64 }, Agent(u32), Launch, Terminal, Task, Files, Edit(Kind, String), Anomalies, Pulls, Root, Add, Refresh }
 
 impl App {
     fn open_research(&mut self) {
@@ -3000,6 +3017,7 @@ impl App {
                 _ => "WORK",
             }.into();
         }
+        if let WorkAct::Finished { project, .. } = action { return tilde(project); }
         if let WorkAct::Project(key) = action {
             if self.home_need(key).is_some() { return "NEEDS YOU".into(); }
             let folder = parent(key);
@@ -3011,9 +3029,6 @@ impl App {
     pub fn work_rows(&self, w: &World, key: &str) -> Vec<(String, String, WorkAct)> {
         let mut rows = vec![];
         if key == crate::workspace::HOME {
-            rows.push(("Manage sectors and folders".into(), "Add sector roots or remove folders from the map".into(), WorkAct::Root));
-            rows.push(("Add a folder".into(), "Any existing or new project folder".into(), WorkAct::Add));
-            rows.push(("Refresh projects".into(), if self.discovering.is_some() { "Discovering repositories…".into() } else { "Discover Git projects under all sector roots".into() }, WorkAct::Refresh));
             let mut planets: Vec<_> = w.planets.iter().filter(|p| p.key != crate::workspace::HOME).collect();
             planets.sort_by_key(|p| (self.home_need(&p.key).map_or(2, |a| if a.status == Status::Blocked { 0 } else { 1 }), parent(&p.key), p.name.to_lowercase()));
             for p in planets {
@@ -3025,7 +3040,16 @@ impl App {
                 let note = self.home_need(&p.key).map_or_else(|| counts.join(" · "), |a| a.ask.as_ref().map_or(a.title.as_str(), |q| q.question.as_str()).into());
                 rows.push((p.name.clone(), note, WorkAct::Project(p.key.clone())));
             }
-            let actions: Vec<_> = rows.drain(..3).collect(); rows.extend(actions);
+            if !self.briefing.rows.is_empty() {
+                let at = rows.iter().position(|(_, _, a)| matches!(a, WorkAct::Project(p) if self.home_need(p).is_none())).unwrap_or(rows.len());
+                let completed = self.briefing.rows.iter().filter(|m| !self.workspace.hidden.contains(&m.cwd)).filter_map(|m| {
+                    Some((clip(m.text.trim(), 140), tilde(&m.cwd), WorkAct::Finished { project: m.cwd.clone(), id: m.id, at: m.done_at? }))
+                });
+                rows.splice(at..at, completed);
+            }
+            rows.push(("Manage sectors and folders".into(), "Add sector roots or remove folders from the map".into(), WorkAct::Root));
+            rows.push(("Add a folder".into(), "Any existing or new project folder".into(), WorkAct::Add));
+            rows.push(("Refresh projects".into(), if self.discovering.is_some() { "Discovering repositories…".into() } else { "Discover Git projects under all sector roots".into() }, WorkAct::Refresh));
         } else {
             rows.push((if w.planet(key).is_some_and(|p| p.host.is_some()) { "Give this station a task" } else { "Give this planet a task" }.into(), "An available agent here takes it; busy agents finish first".into(), WorkAct::Task));
             rows.push(("Launch an agent from Home".into(), "Claude · Codex · Grok".into(), WorkAct::Launch));
@@ -3071,6 +3095,12 @@ impl App {
         match action {
             WorkAct::Research => self.open_research(),
             WorkAct::Project(key) => { self.sel = Some(Sel::Planet(key.clone())); self.mode = Mode::Workspace { key, sel: 0 }; }
+            WorkAct::Finished { project, id, .. } => {
+                let world = self.moon_host(&project).unwrap_or(project);
+                if let Some(sel) = self.mission_log(&world).iter().position(|(_, m)| m.id == id) {
+                    self.mode = Mode::Log { world, sel, open: HashSet::from([id]), from_home: Some(id) };
+                }
+            }
             WorkAct::Agent(id) => { self.workspace_return = Some(key.into()); self.open_comms(id, client, l); }
             WorkAct::Launch => { self.workspace_return = Some(key.into()); self.mode = Mode::Deploy { planet: key.into(), kind: 0 }; }
             WorkAct::Terminal => { self.workspace_return = Some(key.into()); self.spawn("shell", Path::new(key), client, t); }
@@ -3489,12 +3519,17 @@ fn handle(
             }
             return false;
         }
-        Mode::Log { world, sel, open } => {
+        Mode::Log { world, sel, open, from_home } => {
+            let from_home = *from_home;
             let (world, mut s) = (world.clone(), *sel);
             let mut open = std::mem::take(open);
             let log: Vec<(u32, Option<u32>)> = app.mission_log(&world).iter().map(|(_, m)| (m.id, m.agent)).collect();
             match k.code {
-                KeyCode::Esc | KeyCode::Char('L') | KeyCode::Char('q') => app.mode = Mode::Galaxy,
+                KeyCode::Esc | KeyCode::Char('L') | KeyCode::Char('q') => app.mode = if let Some(id) = from_home {
+                    let key = crate::workspace::HOME.to_string();
+                    let sel = app.work_rows(w, &key).iter().position(|r| matches!(r.2, WorkAct::Finished { id: mid, .. } if mid == id)).unwrap_or(0);
+                    Mode::Workspace { key, sel }
+                } else { Mode::Galaxy },
                 KeyCode::Up | KeyCode::Char('k') => s = s.saturating_sub(1),
                 KeyCode::Down | KeyCode::Char('j') => s = (s + 1).min(log.len().saturating_sub(1)),
                 KeyCode::Home | KeyCode::Char('g') => s = 0,
@@ -3504,6 +3539,7 @@ fn handle(
                     if let Some((id, _)) = log.get(s) {
                         client.send(Cmd::Scrub(*id));
                         app.missions.retain(|m| m.id != *id);
+                        app.briefing.rows.retain(|m| m.id != *id);
                         s = s.saturating_sub(1);
                     }
                 }
@@ -3749,7 +3785,7 @@ fn handle(
         },
         KeyCode::Char('L') => match app.sel_planet() {
             // a station's log is its world's, so the family's work reads together
-            Some(p) => app.mode = Mode::Log { world: app.moon_host(&p).unwrap_or(p), sel: 0, open: HashSet::new() },
+            Some(p) => app.mode = Mode::Log { world: app.moon_host(&p).unwrap_or(p), sel: 0, open: HashSet::new(), from_home: None },
             None => app.toast("select a world to see its mission log", t),
         },
         KeyCode::Char('S') => app.mode = Mode::Situation { id: app.log.front().map_or(0, |e| e.id), typing: false },
@@ -5668,6 +5704,69 @@ mod workspace_tests {
     }
 
     #[test]
+    fn home_briefing_opens_the_selected_mission_without_a_ship() {
+        let mut app = App::new();
+        app.projects = vec!["/code/busy".into(), "/code/quiet".into()];
+        let mut blocked = ship_card_tests::ship(88, false);
+        blocked.cwd = "/code/busy".into(); blocked.status = Status::Blocked; app.agents.push(blocked);
+        let w = app.world(1.0, 0.0);
+        let key = crate::workspace::HOME;
+        let (client, commands) = Client::recording();
+        let now = survey::now() as u64;
+        let done = |id, project: &str, text: &str| Mission { id, cwd: project.into(), text: text.into(), at: now - 200, done_at: Some(now - 120),
+            state: "done".into(), agent: Some(42), ..Mission::default() };
+        let selected = done(4, "/code/api", "Fix search\nCheck empty queries");
+        app.missions = vec![Mission { state: "queued".into(), done_at: None, ..done(8, "/code/api", "Queued") },
+            done(2, "/code/api", "Earlier work"), selected.clone(), done(7, "/removed", "Hidden project")];
+        app.workspace.hidden.push("/removed".into());
+        let dir = std::env::temp_dir().join(format!("empire-home-briefing-{}", std::process::id()));
+        let path = dir.join("visit.json");
+        crate::briefing::Briefing::default().observe(&path, &app.missions[..2]).unwrap();
+        app.briefing.observe(&path, &app.missions).unwrap();
+        let rows = app.work_rows(&w, key);
+        let pos = rows.iter().position(|r| matches!(r.2, WorkAct::Finished { id: 4, .. })).unwrap();
+        assert!(matches!(&rows[0].2, WorkAct::Project(p) if p == "/code/busy"));
+        assert!(pos < rows.iter().position(|r| matches!(&r.2, WorkAct::Project(p) if p == "/code/quiet")).unwrap());
+        assert!(!rows.iter().any(|r| r.0 == "Hidden project"));
+        for cols in [40, 80, 140] {
+            let mut fb = Fb::new(cols, 32); let l = Lay::new(&fb, false);
+            app.mode = Mode::Workspace { key: key.into(), sel: pos };
+            draw::frame(&mut fb, &mut app, &w, &l, 1.0, None);
+            let lines: Vec<String> = fb.txt.chunks(cols).map(|row| row.iter().map(|c| c.map_or(' ', |tc| tc.ch)).collect()).collect();
+            let row = lines.iter().position(|s| s.contains("Fix search")).unwrap();
+            assert!(lines[row].contains("2m ago") && lines[row - 1].contains("/code/api") && lines[row - 2].contains("SINCE YOUR LAST VISIT"));
+            assert_eq!(lines[30].trim(), "Enter mission log · Esc galaxy", "{cols} cols: |{}|", lines[30]);
+            if cols == 80 {
+                let click = Event::Mouse(event::MouseEvent { kind: MouseEventKind::Up(MouseButton::Left), column: 6, row: row as u16, modifiers: KeyModifiers::NONE });
+                handle(&mut app, &w, &l, &client, None, click, 1.0, &mut None);
+            } else { press(&mut app, &w, &l, &client, KeyCode::Enter); }
+            let Mode::Log { world, sel, open, .. } = &app.mode else { panic!("expected mission log") };
+            assert_eq!(app.mission_log(world)[*sel].1.id, 4);
+            assert!(open.contains(&4));
+            draw::frame(&mut fb, &mut app, &w, &l, 1.0, None);
+            let text: String = fb.txt.iter().map(|c| c.map_or(' ', |tc| tc.ch)).collect();
+            assert!(text.contains("Check empty queries"));
+            if cols == 40 {
+                let mut updated = app.missions.clone();
+                updated.push(Mission { id: 9, state: "active".into(), ..app.missions[0].clone() });
+                // these completions were already awarded on the previous visit
+                app.prestige.counted.extend(updated.iter().filter(|m| m.state == "done").map(|m| format!("mission-{}-{}", m.id, m.at)));
+                app.track(updated, &mut vec![]);
+                let Mode::Log { world, sel, .. } = &app.mode else { unreachable!() };
+                assert_eq!(app.mission_log(world)[*sel].1.id, 4);
+            }
+            press(&mut app, &w, &l, &client, KeyCode::Esc);
+            assert!(matches!(&app.mode, Mode::Workspace { key: home, sel } if home == key && *sel == pos));
+        }
+        assert!(commands.try_iter().next().is_none(), "reading a mission never opens a ship");
+        app.briefing.rows.clear();
+        let mut fb = Fb::new(80, 32); let l = Lay::new(&fb, false);
+        draw::frame(&mut fb, &mut app, &w, &l, 1.0, None);
+        assert!(!fb.txt.iter().map(|c| c.map_or(' ', |tc| tc.ch)).collect::<String>().contains("SINCE YOUR LAST VISIT"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn home_groups_quiet_projects_and_mouse_opens_the_rendered_row() {
         let mut app = App::new(); app.history.clear(); app.workspace.root = "/code".into();
         app.projects = vec!["/code/team/zebra".into(), "/code/tools/alpha".into(), "/code/team/api".into(), "/code/tools/review".into()];
@@ -6124,7 +6223,7 @@ mod outcome_tests {
             m(4, Some(Outcome { label: "partial".into(), conf: 0.2 })),
         ];
         let w = app.world(0.0, 0.0);
-        let text = lines(&mut app, &w, Mode::Log { world: "/code/review".into(), sel: 0, open: HashSet::new() });
+        let text = lines(&mut app, &w, Mode::Log { world: "/code/review".into(), sel: 0, open: HashSet::new(), from_home: None });
         let row = |n: u32| text.lines().find(|l| l.contains(&format!("job {n}"))).unwrap_or_else(|| panic!("job {n} missing in\n{text}")).to_string();
         assert!(row(1).contains("✖ looks failed"), "{}", row(1));
         for n in [2, 3, 4] {
@@ -6132,7 +6231,7 @@ mod outcome_tests {
             assert!(!r.contains('✖') && !r.contains('◐') && !r.to_lowercase().contains("completed"), "{r}");
         }
         let open = HashSet::from([1, 4]);
-        let text = lines(&mut app, &w, Mode::Log { world: "/code/review".into(), sel: 0, open });
+        let text = lines(&mut app, &w, Mode::Log { world: "/code/review".into(), sel: 0, open, from_home: None });
         assert_eq!(text.matches("looks failed").count(), 2, "row and details: {text}");
         assert!(!text.contains("partly done"));
     }

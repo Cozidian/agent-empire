@@ -120,7 +120,7 @@ pub fn frame(fb: &mut Fb, app: &mut App, w: &World, l: &Lay, t: f32, sound: Opti
         Mode::Brief { planet, text, kind, launch, attachments, sending } => brief(fb, app, planet, text, *kind, *launch, attachments, *sending, l, t),
         Mode::Actions { planet, sel } => actions(fb, app, planet, *sel, l),
         Mode::Build { planet, sel } => build_menu(fb, app, planet, *sel, l),
-        Mode::Log { world, sel, open } => mission_log(fb, app, world, *sel, open, l, t),
+        Mode::Log { world, sel, open, .. } => mission_log(fb, app, world, *sel, open, l, t),
         _ => {}
     }
     if !app.online {
@@ -2066,13 +2066,23 @@ impl WorkspaceLayout {
             layout.items.clear(); layout.headings.clear();
             let mut y = 7;
             let mut group = None;
+            let mut in_briefing = false;
             for (i, (_, _, action)) in rows.iter().enumerate().skip(off) {
                 let next = Some(app.work_group(key, action));
                 let h = if matches!(action, WorkAct::Agent(_)) || matches!(action, WorkAct::Project(p) if app.home_need(p).is_some()) { 2 } else { 1 };
-                let heading = next != group;
-                let gap = if heading { if group.is_some() { 2 } else { 1 } } else { 0 };
+                let finished = matches!(action, WorkAct::Finished { .. });
+                let heading = next != group || finished != in_briefing;
+                let start = finished && !in_briefing;
+                let gap = if heading { if group.is_some() { 2 } else { 1 } } else { 0 } + i32::from(start);
                 if y + gap + h > l.rows - 3 { break; }
-                if heading { y += gap; layout.headings.push((y - 1, next.clone().unwrap())); group = next; }
+                if heading {
+                    y += gap;
+                    if start { layout.headings.push((y - 2, "SINCE YOUR LAST VISIT".into())); }
+                    let name = next.as_deref().unwrap_or_default();
+                    let name = if finished { path_tail(name, (layout.width - 6).max(1) as usize) } else { name.into() };
+                    layout.headings.push((y - 1, name)); group = next;
+                }
+                in_briefing = finished;
                 layout.items.push((i, y, h)); y += h;
             }
             if layout.items.iter().any(|(i, _, _)| *i == sel) || off >= sel { break; }
@@ -2129,7 +2139,12 @@ fn workspace(fb: &mut Fb, app: &App, w: &World, key: &str, sel: usize, l: &Lay, 
         let bg = if i == sel { SELBG } else { PANEL };
         fb.panel(1, y, width - 2, height, bg);
         seg(fb, 2, y, if i == sel { "›" } else { " " }, 1, accent, Some(bg));
-        if home {
+        if let WorkAct::Finished { at, .. } = action {
+            let when = format!("{} ago", ago((survey::now() as u64).saturating_sub(*at) as f32));
+            let size = when.chars().count() as i32;
+            seg(fb, 4, y, title, width - 9 - size, if i == sel { accent } else { TEXT }, Some(bg));
+            seg(fb, width - 3 - size, y, &when, size, DIM, Some(bg));
+        } else if home {
             let need = if let WorkAct::Project(p) = action { app.home_need(p) } else { None };
             let warn = need.filter(|a| a.status == Status::Done).and_then(|a| a.outcome.as_ref()).and_then(|o| o.warn());
             let label = need.map_or_else(|| if matches!(action, WorkAct::Project(_)) { note.as_str() } else { "" }, |a| if a.status == Status::Blocked { "Needs input" } else { warn.map_or("Ready to check", |w| w.text) });
@@ -2148,7 +2163,8 @@ fn workspace(fb: &mut Fb, app: &App, w: &World, key: &str, sel: usize, l: &Lay, 
     }
     fb.panel(0, l.rows - 2, l.cols, 2, BAR);
     let terminal = rows.get(sel).is_some_and(|r| matches!(r.2, WorkAct::Agent(id) if app.agent(id).is_some_and(|a| a.kind == "shell")));
-    seg(fb, 2, l.rows - 2, if home { "Enter open · t task · b terminal · e agent · p PRs · x remove · n folder · r sectors · ^R refresh · Esc galaxy" }
+    seg(fb, 2, l.rows - 2, if rows.get(sel).is_some_and(|r| matches!(r.2, WorkAct::Finished { .. })) { "Enter mission log · Esc galaxy" }
+        else if home { "Enter open · t task · b terminal · e agent · p PRs · x remove · n folder · r sectors · ^R refresh · Esc galaxy" }
         else if terminal { "Enter reopen · b new terminal · x close · ↑↓ choose · H home · Esc galaxy" }
         else if rows.get(sel).is_some_and(|r| matches!(r.2, WorkAct::Edit(..))) { "Enter edit in your editor · ↑↓ choose · t task · b terminal · H home · Esc galaxy" }
         else { "↑↓ choose · Enter open · t task · b terminal · e agent · p PRs · a anomalies · x dismiss · H home" }, l.cols - 4, TEXT, Some(BAR));
