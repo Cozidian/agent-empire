@@ -187,6 +187,7 @@ fn status(path: &str, w: &mut World) {
     w.checked = Some(now());
     w.conflicts.clear();
     w.dirty = 0;
+    (w.ahead, w.behind) = (0, 0); // git omits branch.ab without an upstream
     for line in s.lines() {
         if let Some(b) = line.strip_prefix("# branch.head ") {
             w.branch = if b == "(detached)" { "detached".into() } else { b.into() };
@@ -438,18 +439,49 @@ fn find<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value
 }
 
 #[cfg(test)]
-mod anomaly_tests {
+mod survey_tests {
     use super::*;
+
+    fn test_git(dir: &Path, args: &[&str]) -> std::process::Output {
+        Command::new("git").arg("-C").arg(dir)
+            .args(["-c", "user.name=Empire Test", "-c", "user.email=empire@example.invalid", "-c", "commit.gpgsign=false"]).args(args).output().unwrap()
+    }
+
+    fn run_git(dir: &Path, args: &[&str]) {
+        let out = test_git(dir, args);
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    #[test]
+    fn switching_away_from_an_upstream_clears_push_and_pull_counts() {
+        let dir = std::env::temp_dir().join(format!("empire-branch-counts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |args: &[&str]| run_git(&dir, args);
+        run(&["init", "-b", "main"]);
+        run(&["commit", "--allow-empty", "-m", "base"]);
+        run(&["branch", "--track", "topic", "main"]);
+        run(&["commit", "--allow-empty", "-m", "upstream work"]);
+        run(&["checkout", "topic"]);
+        run(&["commit", "--allow-empty", "-m", "local work"]);
+
+        let path = dir.to_str().unwrap();
+        let mut world = World::default();
+        for target in [&["checkout", "--no-track", "-b", "solo"][..], &["checkout", "--detach"][..]] {
+            run(&["checkout", "topic"]);
+            status(path, &mut world);
+            assert_eq!((world.ahead, world.behind), (1, 1));
+            run(target);
+            status(path, &mut world);
+            assert_eq!((world.ahead, world.behind), (0, 0));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn a_real_merge_conflict_is_surveyed_and_recovery_clears_it() {
         let dir = std::env::temp_dir().join(format!("empire-conflict-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let git = |args: &[&str]| Command::new("git").arg("-C").arg(&dir)
-            .args(["-c", "user.name=Empire Test", "-c", "user.email=empire@example.invalid", "-c", "commit.gpgsign=false"]).args(args).output().unwrap();
-        let run = |args: &[&str]| {
-            let out = git(args);
-            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-        };
+        let run = |args: &[&str]| run_git(&dir, args);
         run(&["init", "-b", "main"]);
         std::fs::write(dir.join("file with spaces.txt"), "base\n").unwrap();
         run(&["add", "."]); run(&["commit", "-m", "base"]);
@@ -459,7 +491,7 @@ mod anomaly_tests {
         run(&["checkout", "main"]);
         std::fs::write(dir.join("file with spaces.txt"), "world\n").unwrap();
         run(&["commit", "-am", "world"]);
-        let merge = git(&["merge", "moon"]);
+        let merge = test_git(&dir, &["merge", "moon"]);
         assert_eq!(merge.status.code(), Some(1), "merge must reach the conflict: {}", String::from_utf8_lossy(&merge.stderr));
         let path = dir.to_str().unwrap();
         let mut world = World::default();
