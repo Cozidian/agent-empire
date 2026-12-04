@@ -2,6 +2,7 @@ mod research;
 mod workspace;
 mod worktree;
 mod anomaly;
+mod briefing;
 mod client;
 mod daemon;
 mod draw;

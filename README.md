@@ -151,6 +151,11 @@ running sessions remain visible unless explicitly removed as described above. Di
 charted without requiring an agent.
 
 Home puts projects needing you first, with clear input/check labels and their latest question or task.
+**Since your last visit** groups missions that finished while you were away by project, newest first
+within each project. Each row shows the task and how long ago it finished. Press **Enter** to read
+its expanded mission log entry, even after the ship has been dismissed. **Esc** returns to Home.
+The first launch starts fresh. Subsequent launches show completions since the last fleet snapshot
+seen by any galaxy window. The section appears only when there is something to show.
 Other projects use compact rows grouped by parent folder; only nonzero ship and terminal counts
 are shown. The selected project's full path stays in the footer. Folder headings are not selectable.
 Choose a project to open its workspace, or press **e** on its Home row to launch a ship.
@@ -378,6 +383,8 @@ empire sounds          # preview sound cues
 
 State lives under `$XDG_STATE_HOME/empire` (normally `~/.local/state/empire`): workspace settings,
 session registry, tasks, discoveries, screenshots, progress and visited projects.
+Home records its latest observed mission completion time and the mission IDs and submission timestamps
+at that second in `$XDG_STATE_HOME/empire/visit.json` (normally `~/.local/state/empire/visit.json`).
 
 To make a local build available on PATH:
 
